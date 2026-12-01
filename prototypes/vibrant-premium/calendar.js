@@ -765,24 +765,31 @@
       };
     }
 
-    const timeMatch = command.match(/\b(?:at|for)\s+(\d{1,2})(?:[:](\d{2}))?\s*(am|pm)?\b/);
-    if (!timeMatch) throw new Error("Say a time such as at 10 AM or at 14:30.");
-    let hour = Number(timeMatch[1]);
-    const minute = Number(timeMatch[2] || 0);
-    const meridiem = timeMatch[3];
-    if (meridiem === "pm" && hour < 12) hour += 12;
-    if (meridiem === "am" && hour === 12) hour = 0;
-    if (hour > 23 || minute > 59) throw new Error("The spoken time is not valid.");
-
-    let start = brusselsDateToUtc(dateParts.year, dateParts.monthIndex, dateParts.day, hour, minute);
-    if (!/\b(20\d{2})\b/.test(command) && start < now && !/\b(today|tomorrow)\b/.test(command)) {
-      start = brusselsDateToUtc(dateParts.year + 1, dateParts.monthIndex, dateParts.day, hour, minute);
+    const timePattern = /\b(?:(?:at|for)\s+)(\d{1,2})(?:[:](\d{2}))?\s*(am|pm)?\b/g;
+    const timeMatches = [...command.matchAll(timePattern)];
+    if (!timeMatches.length) throw new Error("Say a time such as at 10 AM or at 14:30.");
+    const starts = timeMatches.map((timeMatch) => {
+      let hour = Number(timeMatch[1]);
+      const minute = Number(timeMatch[2] || 0);
+      const meridiem = timeMatch[3];
+      if (meridiem === "pm" && hour < 12) hour += 12;
+      if (meridiem === "am" && hour === 12) hour = 0;
+      if (hour > 23 || minute > 59) throw new Error("The spoken time is not valid.");
+      let start = brusselsDateToUtc(dateParts.year, dateParts.monthIndex, dateParts.day, hour, minute);
+      if (!/\b(20\d{2})\b/.test(command) && start < now && !/\b(today|tomorrow)\b/.test(command)) {
+        start = brusselsDateToUtc(dateParts.year + 1, dateParts.monthIndex, dateParts.day, hour, minute);
+      }
+      if (addAction && start <= now) throw new Error("New availability must be in the future.");
+      return start;
+    });
+    if (new Set(starts.map((start) => start.toISOString())).size !== starts.length) {
+      throw new Error("The command contains the same time more than once.");
     }
-    if (addAction && start <= now) throw new Error("New availability must be in the future.");
 
     return {
       action: addAction ? "add" : "remove",
-      start,
+      start: starts[0],
+      starts,
       duration: isCoaching ? 60 : 20,
       slotType: isCoaching ? "coaching" : "consultation"
     };
@@ -805,19 +812,21 @@
     const bulkLabel = parsed.duration === 60 ? "1-hour coaching sessions" : "20-minute consultations";
     setStatus(commandStatus, parsed.bulk
       ? `Checking available ${bulkLabel} on ${dayDateFormatter.format(parsed.start)}...`
+      : parsed.action === "add" && parsed.starts.length > 1
+        ? `Adding ${parsed.starts.length} ${bulkLabel}...`
       : `${parsed.action === "add" ? "Adding" : "Removing"} ${longDateFormatter.format(parsed.start)}...`, "info");
     let error;
     let removedCount = 0;
     if (parsed.action === "add") {
-      const end = new Date(parsed.start.getTime() + parsed.duration * 60000);
-      ({ error } = await client.from("consultation_slots").insert({
+      const slotsToAdd = parsed.starts.map((start) => ({
         slot_type: parsed.slotType,
         duration_minutes: parsed.duration,
-        starts_at: parsed.start.toISOString(),
-        ends_at: end.toISOString(),
+        starts_at: start.toISOString(),
+        ends_at: new Date(start.getTime() + parsed.duration * 60000).toISOString(),
         status: "available",
         created_by: state.user.id
       }));
+      ({ error } = await client.from("consultation_slots").insert(slotsToAdd));
     } else if (parsed.bulk) {
       const { data: matchingSlots, error: findError } = await client
         .from("consultation_slots")
@@ -873,7 +882,9 @@
 
     setStatus(commandStatus, parsed.bulk
       ? `Removed ${removedCount} available ${bulkLabel} on ${dayDateFormatter.format(parsed.start)}.`
-      : `Calendar updated: ${longDateFormatter.format(parsed.start)}.`, "success");
+      : parsed.action === "add" && parsed.starts.length > 1
+        ? `Calendar updated: ${parsed.starts.length} ${bulkLabel} added for ${dayDateFormatter.format(parsed.start)}.`
+        : `Calendar updated: ${longDateFormatter.format(parsed.start)}.`, "success");
     commandInput.value = "";
     await Promise.all([loadAllCalendars(), loadOwnerAgenda()]);
   }
